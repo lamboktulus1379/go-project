@@ -8,6 +8,13 @@ services:
       - MYSQL_PORT=3306
       - MYSQL_ROOT_PASSWORD=root123
       - MYSQL_DATABASE=project
+      # Postgres connection for local/dev
+      - DB_VENDOR=postgres
+      - DB_HOST=psqldb
+      - DB_PORT=5432
+      - DB_NAME=my_project
+      - DB_USER=project
+      - DB_PASSWORD=MyPassword_123
       - GO_ENV=production
       - TZ=Asia/Jakarta
       - ENV=
@@ -16,6 +23,7 @@ services:
       - "8081:8081"
     depends_on:
       - db
+      - psqldb
     volumes:
       - "/etc/timezone:/etc/timezone:ro"
       - "/etc/localtime:/etc/localtime:ro"
@@ -46,6 +54,18 @@ services:
       ENV: 'stage'
     ports:
       - "3308:3306"
+  psqldb:
+    image: postgres:15
+    restart: always
+    environment:
+      POSTGRES_USER: project
+      POSTGRES_PASSWORD: MyPassword_123
+      POSTGRES_DB: my_project
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
 volumes:
   .:
   logvolume01: {}
+  pgdata:

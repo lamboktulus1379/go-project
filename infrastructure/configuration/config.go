@@ -190,8 +190,19 @@ func initDatabase(C *Config) {
 	if C.Database.Psql.Host == "" {
 		C.Database.Psql.Host = os.Getenv("DB_HOST")
 	}
+	// Prefer DB_USER, fallback to POSTGRES_USER for local docker-compose setups
+	if C.Database.Psql.User == "" {
+		if v := os.Getenv("DB_USER"); v != "" {
+			C.Database.Psql.User = v
+		} else if v := os.Getenv("POSTGRES_USER"); v != "" {
+			C.Database.Psql.User = v
+		}
+	}
 	if C.Database.Psql.Password == "" {
 		C.Database.Psql.Password = os.Getenv("DB_PASSWORD")
+		if C.Database.Psql.Password == "" {
+			C.Database.Psql.Password = os.Getenv("POSTGRES_PASSWORD")
+		}
 	}
 	if C.Database.Psql.Port == "" {
 		C.Database.Psql.Port = os.Getenv("DB_PORT")

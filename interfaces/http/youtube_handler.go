@@ -1,11 +1,17 @@
 package http
 
 import (
+	"context"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
+
+	"my-project/infrastructure/clients/youtube"
+	"my-project/infrastructure/configuration"
 
 	"my-project/domain/dto"
+	"my-project/domain/repository"
 	"my-project/usecase"
 
 	"github.com/gin-gonic/gin"
@@ -15,6 +21,8 @@ import (
 type IYouTubeHandler interface {
 	// Video operations
 	GetMyVideos(ctx *gin.Context)
+	// GetMyVideosActiveAccount uses the per-user active YouTubeAccount token (if multi-account provisioning) bypassing global client.
+	GetMyVideosActiveAccount(ctx *gin.Context)
 	SyncMyVideos(ctx *gin.Context)
 	GetVideoDetails(ctx *gin.Context)
 	UploadVideo(ctx *gin.Context)
@@ -50,13 +58,172 @@ type IYouTubeHandler interface {
 // YouTubeHandler implements the YouTube HTTP handlers
 type YouTubeHandler struct {
 	youtubeUseCase usecase.IYouTubeUseCase
+	// accountRepo enables per-user active account token usage (optional)
+	accountRepo repository.IYouTubeAccountRepository
 }
 
 // NewYouTubeHandler creates a new YouTube handler instance
 func NewYouTubeHandler(youtubeUseCase usecase.IYouTubeUseCase) IYouTubeHandler {
-	return &YouTubeHandler{
-		youtubeUseCase: youtubeUseCase,
+	return &YouTubeHandler{youtubeUseCase: youtubeUseCase}
+}
+
+// NewYouTubeHandlerWithAccounts creates a handler aware of multi-account repository
+func NewYouTubeHandlerWithAccounts(youtubeUseCase usecase.IYouTubeUseCase, acctRepo repository.IYouTubeAccountRepository) IYouTubeHandler {
+	return &YouTubeHandler{youtubeUseCase: youtubeUseCase, accountRepo: acctRepo}
+}
+
+// GetMyVideosActiveAccount handles GET /api/youtube/videos/active
+// It expects middleware to have populated user_id and the active account
+// will be resolved via the account CRUD repository (future enhancement).
+// For now it simply delegates to GetMyVideos with source=youtube forcing
+// a live fetch, serving as a distinct endpoint for FE to target multi-account testing.
+func (h *YouTubeHandler) GetMyVideosActiveAccount(ctx *gin.Context) {
+	// If no account repo wired yet, fall back to existing behavior
+	if h.accountRepo == nil {
+		ctx.Request.URL.RawQuery = ctx.Request.URL.RawQuery + "&source=youtube"
+		h.GetMyVideos(ctx)
+		return
 	}
+	userID := ctx.GetString("user_id")
+	if userID == "" {
+		ctx.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+	acc, err := h.accountRepo.GetActiveByUserID(ctx.Request.Context(), userID)
+	if err != nil {
+		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "failed to resolve active account", "message": err.Error()})
+		return
+	}
+	if acc == nil {
+		ctx.JSON(http.StatusNotFound, gin.H{"error": "no active youtube account"})
+		return
+	}
+	// Build a per-account transient client by cloning base client's oauth config
+	// Attempt to access underlying concrete YouTube client by duck-typing common methods we need.
+	// We only require CloneForAccount + AccessToken + TokenExpiry + GetMyVideos + channelID field.
+	baseCtx := ctx.Request.Context()
+	// First try: if use case concrete type, get repository directly
+	var underlying repository.IYouTube
+	if ucConcrete, ok := h.youtubeUseCase.(interface{ Repository() repository.IYouTube }); ok {
+		underlying = ucConcrete.Repository()
+	}
+	if underlying == nil {
+		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "underlying youtube repository unavailable"})
+		return
+	}
+	// Direct assertion to struct providing CloneForAccount
+	clientImpl, ok := underlying.(interface {
+		CloneForAccount(context.Context, string, string, string) (*youtube.Client, error)
+	})
+	if !ok {
+		// underlying might be a wrapper: try to fetch a field via interface method Underlying()
+		if uw, ok2 := underlying.(interface{ Underlying() repository.IYouTube }); ok2 {
+			if inner, ok3 := uw.Underlying().(interface {
+				CloneForAccount(context.Context, string, string, string) (*youtube.Client, error)
+			}); ok3 {
+				clientImpl = inner
+				ok = true
+			}
+		}
+	}
+	var clonedClient *youtube.Client
+	if ok && clientImpl != nil {
+		// Preferred path: clone from underlying client to reuse HTTP setup
+		c, err := clientImpl.CloneForAccount(baseCtx, acc.ChannelID, acc.AccessToken, acc.RefreshToken)
+		if err != nil {
+			// proceed to fallback below
+		} else {
+			clonedClient = c
+		}
+	}
+	if clonedClient == nil {
+		// Fallback: construct a fresh client using global OAuth config + account tokens
+		cfg, _ := configuration.GetYouTubeConfig()
+		if cfg == nil || cfg.ClientID == "" || cfg.ClientSecret == "" || cfg.RedirectURL == "" {
+			ctx.JSON(http.StatusInternalServerError, gin.H{"error": "youtube client does not support per-account clone and oauth config unavailable"})
+			return
+		}
+		yc := &youtube.Config{
+			ClientID:     cfg.ClientID,
+			ClientSecret: cfg.ClientSecret,
+			RedirectURL:  cfg.RedirectURL,
+			AccessToken:  acc.AccessToken,
+			RefreshToken: acc.RefreshToken,
+			ChannelID:    acc.ChannelID,
+		}
+		repo, err := youtube.NewYouTubeClient(baseCtx, yc)
+		if err != nil {
+			ctx.JSON(http.StatusInternalServerError, gin.H{"error": "failed to init per-account youtube client", "message": err.Error()})
+			return
+		}
+		if c, ok2 := repo.(*youtube.Client); ok2 {
+			clonedClient = c
+		} else {
+			ctx.JSON(http.StatusInternalServerError, gin.H{"error": "unexpected youtube client type"})
+			return
+		}
+	}
+	// Prepare request DTO (reuse parsing in GetMyVideos by duplicating minimal logic here to avoid mutating URL)
+	req := &dto.YouTubeVideoListRequest{}
+	if mr := ctx.Query("max_results"); mr != "" {
+		if v, e := strconv.ParseInt(mr, 10, 64); e == nil {
+			req.MaxResults = v
+		}
+	}
+	if req.MaxResults == 0 {
+		req.MaxResults = 25
+	}
+	req.PageToken = ctx.Query("page_token")
+	if req.PageToken == "" {
+		req.PageToken = ctx.Query("pageToken")
+	}
+	req.Order = ctx.Query("order")
+	req.Q = ctx.Query("q")
+	publishedAfter := ctx.Query("published_after")
+	if publishedAfter == "" {
+		publishedAfter = ctx.Query("publishedAfter")
+	}
+	req.PublishedAfter = publishedAfter
+	publishedBefore := ctx.Query("published_before")
+	if publishedBefore == "" {
+		publishedBefore = ctx.Query("publishedBefore")
+	}
+	req.PublishedBefore = publishedBefore
+	// Force channel ID to cloned client's channel (discovery may have populated) if not explicitly provided
+	if cid := ctx.Query("channel_id"); cid != "" {
+		req.ChannelID = cid
+	} else if cid = ctx.Query("channelId"); cid != "" {
+		req.ChannelID = cid
+	} else if clonedClient != nil {
+		req.ChannelID = clonedClient.ChannelID()
+	}
+
+	// Call directly on cloned client (bypassing cache/persistence repo wrappers) for raw data
+	acctCtx := baseCtx
+	resp, err := clonedClient.GetMyVideos(acctCtx, req)
+	if err != nil {
+		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "failed to fetch videos for active account", "message": err.Error()})
+		return
+	}
+
+	// Detect refresh (access token changed) or channel discovery; persist if changed
+	updated := false
+	if clonedClient.AccessToken() != "" && clonedClient.AccessToken() != acc.AccessToken {
+		acc.AccessToken = clonedClient.AccessToken()
+		acc.TokenExpiry = clonedClient.TokenExpiry()
+		updated = true
+	}
+	if acc.ChannelID == "" && clonedClient.ChannelID() != "" {
+		acc.ChannelID = clonedClient.ChannelID()
+		updated = true
+	}
+	if updated {
+		acc.UpdatedAt = time.Now()
+		if err := h.accountRepo.UpdateAccount(acctCtx, acc); err != nil {
+			// non-fatal; return data anyway
+		}
+	}
+	ctx.JSON(http.StatusOK, gin.H{"success": true, "data": resp, "account_id": acc.AccountID, "channel_id": acc.ChannelID, "source": "youtube-per-account"})
 }
 
 // GetMyVideos handles GET /api/youtube/videos

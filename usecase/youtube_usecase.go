@@ -79,6 +79,9 @@ type YouTubeUseCase struct {
 	cache       repository.IYouTubeCache // optional
 }
 
+// Repository returns the underlying IYouTube repo (for advanced scenarios like per-account swapping).
+func (u *YouTubeUseCase) Repository() repository.IYouTube { return u.youtubeRepo }
+
 // NewYouTubeUseCase creates a new YouTube use case instance
 func NewYouTubeUseCase(youtubeRepo repository.IYouTube) IYouTubeUseCase {
 	return &YouTubeUseCase{youtubeRepo: youtubeRepo}

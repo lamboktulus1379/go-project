@@ -81,6 +81,10 @@ func next(ctx *gin.Context, userRepository repository.IUser, userClaims model.Us
 		return false // Return false to indicate authorization failed
 	}
 	ctx.Set("user_id", userClaims.Issuer)
+	// Also set user_name for downstream authorization (e.g., admin checks)
+	if userClaims.UserName != "" {
+		ctx.Set("user_name", userClaims.UserName)
+	}
 	ctx.Next()
 	return true // Return true to indicate authorization succeeded
 }

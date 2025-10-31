@@ -32,6 +32,58 @@ type Client struct {
 	commentHearts map[string]map[string]bool
 }
 
+// AccessToken returns the current (possibly refreshed) access token (helper for persistence layer)
+func (c *Client) AccessToken() string { return c.accessToken }
+
+// TokenExpiry returns the current token expiry if oauth in use
+func (c *Client) TokenExpiry() time.Time {
+	if c.token == nil {
+		return time.Time{}
+	}
+	return c.token.Expiry
+}
+
+// ChannelID returns the current channel id (may be empty before discovery)
+func (c *Client) ChannelID() string { return c.channelID }
+
+// CloneForAccount builds a new Client instance using the provided account tokens while
+// reusing the oauth client configuration (client id/secret/redirect) from the current client.
+// It does NOT mutate the receiver. ChannelID may be empty; discovery can occur on first call.
+func (c *Client) CloneForAccount(ctx context.Context, accountChannelID, accessToken, refreshToken string) (*Client, error) {
+	if c.oauthConfig == nil {
+		return nil, fmt.Errorf("base client has no oauth configuration to clone")
+	}
+	token := &oauth2.Token{
+		AccessToken:  accessToken,
+		RefreshToken: refreshToken,
+		TokenType:    "Bearer",
+		// Force refresh on first use so we immediately validate + get fresh expiry
+		Expiry: time.Now().Add(-1 * time.Minute),
+	}
+	httpClient := c.oauthConfig.Client(ctx, token)
+	service, err := youtube.NewService(ctx, option.WithHTTPClient(httpClient))
+	if err != nil {
+		return nil, fmt.Errorf("failed to create cloned YouTube service: %w", err)
+	}
+	nc := &Client{
+		service:       service,
+		channelID:     accountChannelID,
+		accessToken:   accessToken,
+		oauthConfig:   c.oauthConfig,
+		token:         token,
+		ctx:           ctx,
+		commentLikes:  make(map[string]map[string]bool),
+		commentHearts: make(map[string]map[string]bool),
+	}
+	if nc.channelID == "" { // attempt discovery
+		if ch, err := nc.GetMyChannel(ctx); err == nil && ch != nil {
+			nc.channelID = ch.ID
+			logger.GetLogger().WithField("channelId", nc.channelID).Info("Detected YouTube channel ID via cloned client")
+		}
+	}
+	return nc, nil
+}
+
 // FetchAndUpdateFromYouTube is not supported in the API client; use repository for DB/cache update
 func (c *Client) FetchAndUpdateFromYouTube(ctx context.Context, videoID string) (*model.YouTubeVideo, error) {
 	return nil, errors.New("FetchAndUpdateFromYouTube is not implemented in the API client; use the repository layer")

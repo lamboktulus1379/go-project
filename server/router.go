@@ -12,6 +12,8 @@ import (
 	httpHandler "my-project/interfaces/http"
 	"my-project/interfaces/middleware"
 
+	"log"
+
 	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt"
@@ -22,9 +24,11 @@ func InitiateRouter(
 	testHandler httpHandler.ITestHandler,
 	youtubeHandler httpHandler.IYouTubeHandler,
 	youtubeAuthHandler httpHandler.IYouTubeAuthHandler,
+	youtubeAccountCRUDHandler httpHandler.IYouTubeAccountCRUDHandler,
 	userRepository repository.IUser,
 	shareHandler httpHandler.IShareHandler,
 	facebookOAuthHandler httpHandler.IFacebookOAuthHandler,
+	googleOAuthHandler httpHandler.IGoogleOAuthHandler,
 ) *gin.Engine {
 	router := gin.New()
 	router.Use(gin.Recovery())
@@ -33,6 +37,29 @@ func InitiateRouter(
 	allowedOriginsEnv := os.Getenv("ALLOWED_ORIGINS")
 	if allowedOriginsEnv == "" {
 		allowedOriginsEnv = os.Getenv("CORS_ALLOWED_ORIGINS")
+	}
+	// Allow-all override: if explicitly requested via environment. We support any of:
+	// 1) ALLOWED_ORIGINS="*" (single asterisk)
+	// 2) CORS_ALLOWED_ORIGINS="*"
+	// 3) ALLOWED_ORIGINS="ALL" (case-insensitive)
+	// 4) CORS_ALLOW_ALL=true|1
+	// When enabled we still want credentials to work, so we DO NOT use AllowAllOrigins (which sets '*'),
+	// instead we provide an AllowOriginFunc that always returns true causing the library to echo the
+	// request Origin value (per gin-contrib/cors behavior) so browsers accept credentials.
+	allowAllFlag := strings.EqualFold(allowedOriginsEnv, "*") || strings.EqualFold(allowedOriginsEnv, "ALL")
+	if !allowAllFlag { // also inspect raw because parse below may split multiple origins
+		allowAllEnv := strings.ToLower(os.Getenv("CORS_ALLOW_ALL"))
+		if allowAllEnv == "true" || allowAllEnv == "1" {
+			allowAllFlag = true
+		}
+	}
+	// Production safeguard: unless explicitly overridden, suppress allow-all in production
+	if allowAllFlag && strings.EqualFold(os.Getenv("ENV"), "production") {
+		prodOverride := strings.ToLower(os.Getenv("CORS_ALLOW_ALL_PROD"))
+		if !(prodOverride == "true" || prodOverride == "1") {
+			log.Println("[CORS] Allow-all requested but blocked in production (set CORS_ALLOW_ALL_PROD=true to enable). Falling back to restricted list.")
+			allowAllFlag = false
+		}
 	}
 	defaultAllowed := []string{
 		"https://tulus.tech",
@@ -85,32 +112,46 @@ func InitiateRouter(
 		}
 		return false
 	}
-	allowedList := defaultAllowed
-	if allowedOriginsEnv != "" {
-		allowedList = parseList(allowedOriginsEnv)
-	}
-	// Use both AllowOrigins (for simple cases) and AllowOriginFunc (for wildcard patterns)
-	router.Use(cors.New(cors.Config{
-		AllowOrigins:     allowedList,
-		AllowMethods:     []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
-		AllowHeaders:     []string{"Origin", "Content-Type", "Accept", "Authorization", "X-Requested-With"},
-		ExposeHeaders:    []string{"Content-Length"},
-		AllowCredentials: true,
-		AllowOriginFunc: func(origin string) bool {
-			// exact match allowed
-			if contains(allowedList, origin) {
-				return true
-			}
-			// wildcard patterns
-			for _, p := range allowedList {
-				if matchesWildcard(p, origin) {
+	if allowAllFlag {
+		// Dynamic reflect-all origins (credentials friendly)
+		router.Use(cors.New(cors.Config{
+			AllowMethods:     []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
+			AllowHeaders:     []string{"Origin", "Content-Type", "Accept", "Authorization", "X-Requested-With"},
+			ExposeHeaders:    []string{"Content-Length"},
+			AllowCredentials: true,
+			AllowOriginFunc:  func(origin string) bool { return true },
+			MaxAge:           12 * time.Hour,
+		}))
+		log.Println("[CORS] Mode=ALLOW-ALL (reflect). All origins accepted with credentials.")
+	} else {
+		allowedList := defaultAllowed
+		if allowedOriginsEnv != "" {
+			allowedList = parseList(allowedOriginsEnv)
+		}
+		// Use both AllowOrigins (for simple cases) and AllowOriginFunc (for wildcard patterns)
+		router.Use(cors.New(cors.Config{
+			AllowOrigins:     allowedList,
+			AllowMethods:     []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
+			AllowHeaders:     []string{"Origin", "Content-Type", "Accept", "Authorization", "X-Requested-With"},
+			ExposeHeaders:    []string{"Content-Length"},
+			AllowCredentials: true,
+			AllowOriginFunc: func(origin string) bool {
+				// exact match allowed
+				if contains(allowedList, origin) {
 					return true
 				}
-			}
-			return false
-		},
-		MaxAge: 12 * time.Hour,
-	}))
+				// wildcard patterns
+				for _, p := range allowedList {
+					if matchesWildcard(p, origin) {
+						return true
+					}
+				}
+				return false
+			},
+			MaxAge: 12 * time.Hour,
+		}))
+		log.Printf("[CORS] Mode=RESTRICTED origins=%d allowAll=false\n", len(allowedList))
+	}
 
 	// Ensure all preflight requests get a 204 with middleware-applied CORS headers
 	router.OPTIONS("/*corsPreflight", func(c *gin.Context) {
@@ -144,8 +185,16 @@ func InitiateRouter(
 		}
 	}
 
+	// Unified auth provider status endpoint (public, no auth). Allows frontends to detect enabled providers in one call.
+	authStatusHandler := httpHandler.NewAuthStatusHandler(googleOAuthHandler, facebookOAuthHandler)
+	router.GET("/auth/status", authStatusHandler.GetStatus)
+
 	api := router.Group("api")
 	api.Use(middleware.Auth(userRepository))
+
+	// Admin API group - protected by Admin middleware (env ADMIN_USERS)
+	adminAPI := api.Group("/admin")
+	adminAPI.Use(middleware.Admin())
 
 	// Lightweight status endpoint to quickly diagnose YouTube configuration and mode
 	api.GET("/youtube/status", func(ctx *gin.Context) {
@@ -248,8 +297,15 @@ func InitiateRouter(
 
 	// OAuth authentication routes
 	if youtubeAuthHandler != nil {
-		router.GET("/auth/youtube", youtubeAuthHandler.GetAuthURL)
-		router.GET("/auth/youtube/callback", youtubeAuthHandler.HandleCallback)
+		// Wrap OAuth endpoints with optionalAuth so a provided JWT sets user_id
+		router.GET("/auth/youtube", func(c *gin.Context) {
+			optionalAuth(c) // populate user_id if valid token present
+			youtubeAuthHandler.GetAuthURL(c)
+		})
+		router.GET("/auth/youtube/callback", func(c *gin.Context) {
+			optionalAuth(c) // ensure user_id available during callback persistence
+			youtubeAuthHandler.HandleCallback(c)
+		})
 		api.GET("/youtube/oauth/status", youtubeAuthHandler.Status)
 	}
 	if facebookOAuthHandler != nil {
@@ -266,6 +322,15 @@ func InitiateRouter(
 		api.POST("/facebook/refresh-pages", facebookOAuthHandler.RefreshPages)
 		api.POST("/facebook/link-page", facebookOAuthHandler.LinkPage)
 		api.POST("/facebook/link-page-url", facebookOAuthHandler.LinkPageURL)
+	}
+
+	// Google OAuth (minimal profile) - optional auth not needed for creation since accounts are independent
+	if googleOAuthHandler != nil {
+		router.GET("/auth/google", googleOAuthHandler.GetAuthURL)
+		router.GET("/auth/google/callback", googleOAuthHandler.Callback)
+		// Public status (optional)
+		router.GET("/google/status", googleOAuthHandler.Status)
+		api.GET("/google/status", googleOAuthHandler.Status)
 	}
 
 	// Temporary test route for YouTube API (bypasses authentication)
@@ -335,12 +400,53 @@ func InitiateRouter(
 		c.JSON(http.StatusOK, gin.H{"video_id": videoID, "records": []interface{}{}})
 	})
 
+	// Always expose YouTube Accounts CRUD (multi-account) regardless of YouTube API handler availability.
+	// These routes manage persisted accounts/tokens and do not require live YouTube API access.
+	youtubeGroup := api.Group("/youtube")
+	if youtubeAccountCRUDHandler != nil {
+		acct := youtubeGroup.Group("/accounts")
+		// New multi-account endpoints
+		acct.GET("", youtubeAccountCRUDHandler.ListSelf)
+		// Alias for early FE implementation
+		acct.GET("/self", youtubeAccountCRUDHandler.ListSelf)
+		// Convenience endpoints
+		acct.GET("/active", youtubeAccountCRUDHandler.GetActiveSelfAccount)
+		acct.POST("/activate", youtubeAccountCRUDHandler.ActivateSelfByIdentifier)
+		acct.POST("", youtubeAccountCRUDHandler.CreateSelf)
+		acct.GET("/:accountId", youtubeAccountCRUDHandler.GetSelfAccount)
+		acct.PUT("/:accountId", youtubeAccountCRUDHandler.UpdateSelfAccount)
+		acct.PATCH("/:accountId", youtubeAccountCRUDHandler.UpdateSelfAccount)
+		acct.DELETE("/:accountId", youtubeAccountCRUDHandler.DeleteSelfAccount)
+		acct.POST("/:accountId/activate", youtubeAccountCRUDHandler.ActivateSelfAccount)
+
+		// Legacy backward-compatible endpoints (relocated to avoid :accountId collision)
+		legacy := youtubeGroup.Group("/legacy/accounts")
+		legacy.GET("/:userId", youtubeAccountCRUDHandler.Get)
+		legacy.PUT("/:userId", youtubeAccountCRUDHandler.Upsert)
+		legacy.DELETE("/:userId", youtubeAccountCRUDHandler.Delete)
+
+		// Self convenience active-account (legacy style)
+		youtubeGroup.GET("/account", func(c *gin.Context) { youtubeAccountCRUDHandler.Get(c) })
+		youtubeGroup.PUT("/account", func(c *gin.Context) { youtubeAccountCRUDHandler.Upsert(c) })
+		youtubeGroup.DELETE("/account", func(c *gin.Context) { youtubeAccountCRUDHandler.Delete(c) })
+	}
+
+	// Admin endpoints for YouTube accounts (list across all users)
+	if youtubeAccountCRUDHandler != nil {
+		adminYouTube := adminAPI.Group("/youtube")
+		adminYouTube.GET("/accounts", youtubeAccountCRUDHandler.AdminListAll)
+		adminYouTube.POST("/accounts/:accountId/activate", youtubeAccountCRUDHandler.AdminActivateByAccountID)
+		adminYouTube.POST("/accounts/activate", youtubeAccountCRUDHandler.AdminActivateByIdentifier)
+	}
+
 	// YouTube API routes (only if handler is available)
 	if youtubeHandler != nil {
-		youtube := api.Group("/youtube")
+		youtube := youtubeGroup
 		{
 			// Video operations
 			youtube.GET("/videos", youtubeHandler.GetMyVideos)
+			// Active-account direct fetch (forces source=youtube) — experimental multi-account endpoint
+			youtube.GET("/videos/active", youtubeHandler.GetMyVideosActiveAccount)
 			youtube.POST("/sync", youtubeHandler.SyncMyVideos)
 			youtube.GET("/videos/:videoId", youtubeHandler.GetVideoDetails)
 			youtube.POST("/videos/upload", youtubeHandler.UploadVideo)
@@ -380,7 +486,7 @@ func InitiateRouter(
 		}
 	} else {
 		// Add fallback endpoints when YouTube is not configured
-		youtube := api.Group("/youtube")
+		youtube := youtubeGroup
 		{
 			youtube.GET("/summary", func(ctx *gin.Context) {
 				ctx.JSON(http.StatusOK, gin.H{

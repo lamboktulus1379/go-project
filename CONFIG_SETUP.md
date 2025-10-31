@@ -152,7 +152,17 @@ For the first time setup:
 - **JWT token errors**: Ensure your `secretKey` matches between frontend and backend
 - **Port conflicts**: Make sure port 10001 is available or change it in your config
 
-### 📚 Additional Resources
+### �️ YouTube Accounts Repository Selection
+
+The YouTube multi-account feature persists linked accounts using a repository that can target PostgreSQL, MSSQL, or an in-memory store. The selection order is:
+
+1. `YOUTUBE_ACCOUNTS_BACKEND` — set to `postgres`, `mssql`, or `memory` to explicitly choose the backend.
+2. `YOUTUBE_ACCOUNTS_PREFER_MSSQL` — when set to `1` (or `true`), MSSQL is preferred over PostgreSQL when both connections exist.
+3. Default — PostgreSQL if available; otherwise MSSQL; otherwise in-memory (no persistence).
+
+When a SQL backend is chosen, the service attempts to ensure the required schema exists on startup.
+
+### �📚 Additional Resources
 
 - [YouTube Data API Documentation](https://developers.google.com/youtube/v3)
 - [Google Cloud Console](https://console.cloud.google.com/)
